@@ -51,31 +51,72 @@ if [ -z "$GAME_DIR" ] || [ ! -d "$GAME_DIR" ]; then
     exit 1
 fi
 
-# Find the game binary (ELF ARM executable in the app directory)
+# Find the game binary — first try appinfo.json "main" field, then scan for ARM ELF
 GAME_BIN=""
-for f in "$GAME_DIR"/*; do
-    if [ -f "$f" ] && file "$f" 2>/dev/null | grep -q "ELF.*ARM"; then
-        GAME_BIN="$f"
-        break
+if [ -f "$GAME_DIR/appinfo.json" ]; then
+    MAIN_FIELD=$(grep -o '"main"[[:space:]]*:[[:space:]]*"[^"]*"' "$GAME_DIR/appinfo.json" | sed 's/.*"\([^"]*\)"/\1/')
+    if [ -n "$MAIN_FIELD" ] && [ -f "$GAME_DIR/$MAIN_FIELD" ]; then
+        GAME_BIN="$GAME_DIR/$MAIN_FIELD"
     fi
-done
+fi
+if [ -z "$GAME_BIN" ]; then
+    # Fallback: scan for ARM ELF in top-level and one level deep
+    for f in "$GAME_DIR"/* "$GAME_DIR"/*/*; do
+        if [ -f "$f" ] && file "$f" 2>/dev/null | grep -q "ELF.*ARM"; then
+            GAME_BIN="$f"
+            break
+        fi
+    done
+fi
 
 if [ -z "$GAME_BIN" ]; then
     echo "Error: No ARM binary found in $GAME_DIR"
     exit 1
 fi
 
+# Ensure execute permission (IPK extraction may strip it)
+chmod +x "$GAME_BIN" 2>/dev/null
+
 GAME_NAME=$(basename "$GAME_BIN")
+
+# Load per-game config from games.cfg
+GAME_ID=$(basename "$(echo "$GAME_DIR" | grep -oP 'apps/\K[0-9]+')" 2>/dev/null)
+GAME_FLAGS=""
+if [ -n "$GAME_ID" ] && [ -f "$RUNNER_DIR/games.cfg" ]; then
+    CFG_LINE=$(grep "^${GAME_ID}|" "$RUNNER_DIR/games.cfg" | head -1)
+    if [ -n "$CFG_LINE" ]; then
+        GAME_FLAGS=$(echo "$CFG_LINE" | cut -d'|' -f2)
+        GAME_NOTES=$(echo "$CFG_LINE" | cut -d'|' -f3)
+        if [ -n "$GAME_NOTES" ]; then
+            echo "Config: $GAME_NOTES"
+        fi
+    fi
+fi
+
+# Merge: command-line flags override, game config flags are base
+ALL_FLAGS="$GAME_FLAGS $SERVER_FLAGS"
+
 echo "Game: $GAME_NAME"
 echo "Dir:  $GAME_DIR"
 echo "Libs: $LIBS_DIR"
+if [ -n "$GAME_FLAGS" ]; then
+    echo "Game flags: $GAME_FLAGS"
+fi
 
 # Clean up stale SHM
 rm -f /dev/shm/webos_pdk_fb /dev/shm/webos_pdk_gl /dev/shm/webos_pdk_input /dev/shm/webos_pdk_audio 2>/dev/null
 
+# Detect rotation from flags — set screen env vars for SDL override
+SCREEN_W=1024
+SCREEN_H=768
+if echo "$ALL_FLAGS" | grep -qi "\-rotate CW\|\-rotate CCW"; then
+    SCREEN_W=768
+    SCREEN_H=1024
+fi
+
 # Start display server
 echo "Starting display server..."
-"$RUNNER_DIR/display_server" $SERVER_FLAGS &
+"$RUNNER_DIR/display_server" $ALL_FLAGS &
 SERVER_PID=$!
 sleep 0.5
 
@@ -101,16 +142,35 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # Run the game via QEMU in foreground
-echo "Launching $GAME_NAME via QEMU..."
-cd "$GAME_DIR" && \
+# Use relative path from GAME_DIR (handles nested binaries like skob2/skob2.exe)
+GAME_REL="${GAME_BIN#$GAME_DIR/}"
+GAME_ABS="$(cd "$GAME_DIR" && realpath "$GAME_REL")"
+echo "Launching $GAME_REL via QEMU..."
+cd "$GAME_DIR"
+
+PRELOAD="$LIBS_DIR/libptrace_stub.so:$LIBS_DIR/libprocself_fix.so:$LIBS_DIR/libcrash_handler.so"
+
+# Detect PIE (DYN) binaries — need explicit ld-linux loader
+ELF_TYPE=$(file "$GAME_BIN" 2>/dev/null)
+if echo "$ELF_TYPE" | grep -q "shared object"; then
+    echo "(PIE binary detected, using ld-linux loader)"
+    LOADER="$SYSROOT/lib/ld-linux.so.3"
+    QEMU_TARGET="$LOADER ./$GAME_REL"
+else
+    QEMU_TARGET="./$GAME_REL"
+fi
+
 SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
 LD_LIBRARY_PATH="$LIBS_DIR" \
 qemu-arm -L "$SYSROOT" \
   -s 16M \
   -E LD_LIBRARY_PATH="$LIBS_DIR" \
-  -E LD_PRELOAD="$LIBS_DIR/libptrace_stub.so" \
+  -E LD_PRELOAD="$PRELOAD" \
   -E SDL_VIDEODRIVER=dummy \
   -E SDL_AUDIODRIVER=dummy \
-  "./$GAME_NAME"
+  -E WEBOS_GAME_EXE="$GAME_ABS" \
+  -E WEBOS_SCREEN_W="$SCREEN_W" \
+  -E WEBOS_SCREEN_H="$SCREEN_H" \
+  $QEMU_TARGET
 
 echo "Game exited."

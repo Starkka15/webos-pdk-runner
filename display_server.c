@@ -84,10 +84,17 @@ static void *input_shm = NULL;
 static void *audio_shm = NULL;
 static int running = 1;
 static int use_gl_relay = 0;
+static int rotate_mode = 0;   /* 0=none, 1=CW(90°), 2=CCW(270°), 3=180° */
 static int win_width = DEFAULT_WIDTH;
 static int win_height = DEFAULT_HEIGHT;
 static SDL_AudioDeviceID audio_dev = 0;
 static int audio_opened = 0;
+
+/* Rotation FBO — game renders here, then we blit to screen rotated */
+static GLuint rot_fbo = 0;
+static GLuint rot_tex = 0;
+static GLuint rot_depth_rbo = 0;
+static int rot_game_w = 0, rot_game_h = 0;  /* game's render resolution */
 
 /* GL object ID mapping: ARM-side ID → server-side GL ID */
 #define MAX_GL_IDS 4096
@@ -241,7 +248,7 @@ static void push_input_event(InputEvent *ev) {
     }
 }
 
-/* Scale window coordinates to game coordinates */
+/* Scale window coordinates to game coordinates, accounting for rotation */
 static void scale_mouse(int wx, int wy, int32_t *gx, int32_t *gy) {
     /* Read the game's framebuffer resolution from FB SHM */
     int game_w = 0, game_h = 0;
@@ -250,14 +257,34 @@ static void scale_mouse(int wx, int wy, int32_t *gx, int32_t *gy) {
         game_w = hdr[0];
         game_h = hdr[1];
     }
+    /* For GL relay, use rotation texture size as game dimensions */
+    if (use_gl_relay && rot_game_w > 0 && rot_game_h > 0) {
+        game_w = rot_game_w;
+        game_h = rot_game_h;
+    }
     /* Fall back if game hasn't set a mode yet */
     if (game_w <= 0 || game_h <= 0) {
         *gx = wx;
         *gy = wy;
         return;
     }
-    *gx = (int32_t)((float)wx / win_width * game_w);
-    *gy = (int32_t)((float)wy / win_height * game_h);
+
+    if (rotate_mode == 1) {
+        /* CW 90°: window (wx,wy) → game (wy, win_width - wx) */
+        *gx = (int32_t)((float)wy / win_height * game_w);
+        *gy = (int32_t)((float)(win_width - 1 - wx) / win_width * game_h);
+    } else if (rotate_mode == 2) {
+        /* CCW 90°: window (wx,wy) → game (win_height - wy, wx) */
+        *gx = (int32_t)((float)(win_height - 1 - wy) / win_height * game_w);
+        *gy = (int32_t)((float)wx / win_width * game_h);
+    } else if (rotate_mode == 3) {
+        /* 180°: window (wx,wy) → game (win_width - wx, win_height - wy) */
+        *gx = (int32_t)((float)(win_width - 1 - wx) / win_width * game_w);
+        *gy = (int32_t)((float)(win_height - 1 - wy) / win_height * game_h);
+    } else {
+        *gx = (int32_t)((float)wx / win_width * game_w);
+        *gy = (int32_t)((float)wy / win_height * game_h);
+    }
 }
 
 static void handle_sdl_events(void) {
@@ -309,6 +336,23 @@ static void handle_sdl_events(void) {
                     running = 0;
                 break;
         }
+    }
+
+    /* Update simulated accelerometer from keyboard state.
+     * TouchPad held landscape: X = left/right tilt, Y = forward/back, Z = gravity.
+     * At rest flat on table: (0, 0, -9.8).
+     * Tilting left:  positive X.  Tilting right: negative X. */
+    if (input_shm) {
+        const Uint8 *keys = SDL_GetKeyboardState(NULL);
+        float ax = 0.0f, ay = 0.0f, az = -9.8f;
+        float tilt = 5.0f;  /* m/s² — moderate tilt */
+        if (keys[SDL_SCANCODE_LEFT]  || keys[SDL_SCANCODE_A]) ax += tilt;
+        if (keys[SDL_SCANCODE_RIGHT] || keys[SDL_SCANCODE_D]) ax -= tilt;
+        if (keys[SDL_SCANCODE_UP]    || keys[SDL_SCANCODE_W]) ay += tilt;
+        if (keys[SDL_SCANCODE_DOWN]  || keys[SDL_SCANCODE_S]) ay -= tilt;
+        *input_shm_accel_x(input_shm) = ax;
+        *input_shm_accel_y(input_shm) = ay;
+        *input_shm_accel_z(input_shm) = az;
     }
 }
 
@@ -403,6 +447,136 @@ static struct {
     uint32_t count;
 } srv_vertex = {0}, srv_texcoord = {0}, srv_color = {0}, srv_normal = {0};
 
+/* --- Rotation: copy backbuffer, clear, draw rotated --- */
+
+/* Set up a rotation FBO at the game's native portrait resolution.
+ * The game renders into this FBO instead of the default framebuffer,
+ * then rotation_present() blits it rotated to the actual window. */
+static void rotation_init_fbo(int w, int h) {
+    if (rot_fbo && rot_game_w == w && rot_game_h == h) return;
+    /* Tear down old resources */
+    if (rot_fbo) { pglDeleteFramebuffers(1, &rot_fbo); rot_fbo = 0; }
+    if (rot_tex) { glDeleteTextures(1, &rot_tex); rot_tex = 0; }
+    if (rot_depth_rbo) { pglDeleteRenderbuffers(1, &rot_depth_rbo); rot_depth_rbo = 0; }
+
+    /* Color attachment */
+    glGenTextures(1, &rot_tex);
+    glBindTexture(GL_TEXTURE_2D, rot_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    /* Depth+Stencil attachment */
+    pglGenRenderbuffers(1, &rot_depth_rbo);
+    pglBindRenderbuffer(GL_RENDERBUFFER, rot_depth_rbo);
+    pglRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+    pglBindRenderbuffer(GL_RENDERBUFFER, 0);
+
+    /* FBO */
+    pglGenFramebuffers(1, &rot_fbo);
+    pglBindFramebuffer(GL_FRAMEBUFFER, rot_fbo);
+    pglFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rot_tex, 0);
+    pglFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rot_depth_rbo);
+
+    GLenum status = pglCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+        fprintf(stderr, "[SERVER] Rotation FBO incomplete: 0x%x\n", status);
+    }
+    /* Leave the rotation FBO bound — game will render into it */
+    rot_game_w = w;
+    rot_game_h = h;
+    fprintf(stderr, "[SERVER] Rotation FBO ready: %dx%d (fbo=%u tex=%u)\n", w, h, rot_fbo, rot_tex);
+}
+
+/* Called after process_gl_commands(), before SwapWindow.
+ * The game has rendered into rot_fbo. We now blit that texture
+ * rotated onto the real window (FBO 0).
+ * Uses glPushAttrib/glPopAttrib to fully save and restore GL state
+ * so the game's state is preserved for the next frame. */
+static void rotation_present(void) {
+    /* Save ALL GL state */
+    glPushAttrib(GL_ALL_ATTRIB_BITS);
+    glPushClientAttrib(GL_CLIENT_ALL_ATTRIB_BITS);
+
+    /* Save all three matrix stacks */
+    glMatrixMode(GL_TEXTURE);
+    glPushMatrix();
+    glLoadIdentity();
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadIdentity();
+    glOrtho(-1, 1, -1, 1, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glLoadIdentity();
+
+    /* Switch to the real window backbuffer */
+    pglBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    /* Set up clean state for our fullscreen quad */
+    glViewport(0, 0, win_width, win_height);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_ALPHA_TEST);
+    glDisable(GL_FOG);
+    glDisable(GL_STENCIL_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_FALSE);
+
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    /* Rotate texture coordinates — vertices fill the screen,
+     * texcoords select orientation */
+    float verts[] = { -1,-1, 1,-1, 1,1, -1,1 };
+    float texc[8];
+    if (rotate_mode == 1) {         /* CW 90° */
+        texc[0]=1; texc[1]=0;  texc[2]=1; texc[3]=1;
+        texc[4]=0; texc[5]=1;  texc[6]=0; texc[7]=0;
+    } else if (rotate_mode == 2) {  /* CCW 90° */
+        texc[0]=0; texc[1]=1;  texc[2]=0; texc[3]=0;
+        texc[4]=1; texc[5]=0;  texc[6]=1; texc[7]=1;
+    } else if (rotate_mode == 3) {  /* 180° */
+        texc[0]=1; texc[1]=1;  texc[2]=0; texc[3]=1;
+        texc[4]=0; texc[5]=0;  texc[6]=1; texc[7]=0;
+    } else {
+        texc[0]=0; texc[1]=0;  texc[2]=1; texc[3]=0;
+        texc[4]=1; texc[5]=1;  texc[6]=0; texc[7]=1;
+    }
+
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, rot_tex);
+    glColor4f(1, 1, 1, 1);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_NORMAL_ARRAY);
+    glVertexPointer(2, GL_FLOAT, 0, verts);
+    glTexCoordPointer(2, GL_FLOAT, 0, texc);
+    glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+
+    /* Restore all three matrix stacks */
+    glMatrixMode(GL_TEXTURE);
+    glPopMatrix();
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+    glPopMatrix();
+
+    /* Restore ALL GL state */
+    glPopClientAttrib();
+    glPopAttrib();
+
+    /* Re-bind the rotation FBO for the next frame's rendering */
+    pglBindFramebuffer(GL_FRAMEBUFFER, rot_fbo);
+}
+
+/* --- GL command processing --- */
+
 static void process_gl_commands(void *shm) {
     uint32_t write_pos = *gl_shm_write_pos(shm);
     void *data = gl_shm_data(shm);
@@ -473,7 +647,15 @@ static void process_gl_commands(void *shm) {
                 glDeleteTextures(n, server_ids);
                 break;
             }
-            case GL_CMD_BIND_TEXTURE: glBindTexture(p[0], map_texture(p[1])); break;
+            case GL_CMD_BIND_TEXTURE: {
+                static int bt_count = 0;
+                GLuint srv_id = map_texture(p[1]);
+                glBindTexture(p[0], srv_id);
+                bt_count++;
+                if (bt_count <= 100 || (bt_count % 500 == 0))
+                    fprintf(stderr, "[SERVER] BindTexture arm=%u srv=%u (count=%d)\n", p[1], srv_id, bt_count);
+                break;
+            }
             case GL_CMD_TEX_IMAGE_2D: {
                 GLenum target = p[0];
                 GLint level = p[1];
@@ -482,6 +664,12 @@ static void process_gl_commands(void *shm) {
                 GLenum fmt = p[5], type = p[6];
                 uint32_t dsize = p[7];
                 void *pix = dsize > 0 ? (p + 8) : NULL;
+                static int texi_dbg = 0;
+                if (texi_dbg < 30) {
+                    fprintf(stderr, "[SERVER] TexImage2D: ifmt=0x%04X %dx%d fmt=0x%04X type=0x%04X dsize=%u px=%s\n",
+                            ifmt, w, h, fmt, type, dsize, pix ? "yes" : "NULL");
+                    texi_dbg++;
+                }
                 /* GLES uses unsized internal formats; desktop GL needs sized ones
                  * for certain types to avoid GL_INVALID_OPERATION */
                 GLint gl_ifmt = ifmt;
@@ -512,16 +700,49 @@ static void process_gl_commands(void *shm) {
                 GLsizei isize = p[5];
                 void *d = (p + 6);
 
+                static int tex_dbg = 0;
+                if (tex_dbg < 50) {
+                    fprintf(stderr, "[SERVER] CompressedTexImage2D: fmt=0x%04X %dx%d level=%d size=%d\n",
+                            ifmt, w, h, level, isize);
+                    tex_dbg++;
+                }
+
                 if (pvrtc_is_pvrtc(ifmt)) {
                     /* PVRTC: decompress to RGBA on CPU, upload uncompressed */
                     int out_size = 0;
                     uint8_t *rgba = pvrtc_decompress(ifmt, d, w, h, &out_size);
                     if (rgba) {
-                        GLenum gl_fmt = (ifmt == PVRTC_RGBA_4BPP || ifmt == PVRTC_RGBA_2BPP)
-                                        ? GL_RGBA : GL_RGBA; /* always RGBA output */
                         glTexImage2D(target, level, GL_RGBA, w, h, 0,
-                                     gl_fmt, GL_UNSIGNED_BYTE, rgba);
+                                     GL_RGBA, GL_UNSIGNED_BYTE, rgba);
                         free(rgba);
+                    } else {
+                        fprintf(stderr, "[SERVER] PVRTC decompress FAILED: 0x%04X %dx%d\n", ifmt, w, h);
+                    }
+                } else if (atc_is_atc(ifmt)) {
+                    /* ATC (Adreno): decompress to RGBA on CPU */
+                    int out_size = 0;
+                    uint8_t *rgba = atc_decompress(ifmt, d, w, h, &out_size);
+                    if (rgba) {
+                        glTexImage2D(target, level, GL_RGBA, w, h, 0,
+                                     GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+                        GLenum aerr = glGetError();
+                        if (aerr)
+                            fprintf(stderr, "[SERVER] ATC upload GL error: 0x%04X fmt=0x%04X %dx%d lv=%d\n", aerr, ifmt, w, h, level);
+                        else if (tex_dbg < 55) {
+                            fprintf(stderr, "[SERVER] ATC decoded OK: fmt=0x%04X %dx%d lv=%d first4=[%02X %02X %02X %02X]\n",
+                                    ifmt, w, h, level, rgba[0], rgba[1], rgba[2], rgba[3]);
+                            if (level == 0 && tex_dbg < 5) {
+                                const uint8_t *s = (const uint8_t *)d;
+                                fprintf(stderr, "[SERVER] ATC src[0..15]: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X\n",
+                                        s[0],s[1],s[2],s[3],s[4],s[5],s[6],s[7],s[8],s[9],s[10],s[11],s[12],s[13],s[14],s[15]);
+                                fprintf(stderr, "[SERVER] ATC out px0-3: (%02X,%02X,%02X,%02X) (%02X,%02X,%02X,%02X) (%02X,%02X,%02X,%02X) (%02X,%02X,%02X,%02X)\n",
+                                        rgba[0],rgba[1],rgba[2],rgba[3], rgba[4],rgba[5],rgba[6],rgba[7],
+                                        rgba[8],rgba[9],rgba[10],rgba[11], rgba[12],rgba[13],rgba[14],rgba[15]);
+                            }
+                        }
+                        free(rgba);
+                    } else {
+                        fprintf(stderr, "[SERVER] ATC decompress FAILED: 0x%04X %dx%d\n", ifmt, w, h);
                     }
                 } else {
                     /* ETC1/ETC2 or other compressed formats */
@@ -531,6 +752,10 @@ static void process_gl_commands(void *shm) {
                          * GPUs support ETC2 via GL_ARB_ES3_compatibility */
                         if (ifmt == 0x8D64) ifmt = 0x9274;
                         pglCompressedTexImage2D(target, level, ifmt, w, h, 0, isize, d);
+                        GLenum err = glGetError();
+                        if (err && tex_dbg < 60) {
+                            fprintf(stderr, "[SERVER] CompressedTex GL error: 0x%04X for fmt=0x%04X\n", err, ifmt);
+                        }
                     }
                 }
                 break;
@@ -639,7 +864,14 @@ static void process_gl_commands(void *shm) {
                 }
                 break;
             case GL_CMD_BIND_FRAMEBUFFER:
-                if (pglBindFramebuffer) pglBindFramebuffer(p[0], map_framebuffer(p[1]));
+                if (pglBindFramebuffer) {
+                    GLuint fbo = map_framebuffer(p[1]);
+                    /* When rotation is active, redirect FBO 0 to our rotation FBO
+                     * so the game renders into a texture we can rotate later */
+                    if (fbo == 0 && rotate_mode && rot_fbo)
+                        fbo = rot_fbo;
+                    pglBindFramebuffer(p[0], fbo);
+                }
                 break;
             case GL_CMD_FRAMEBUFFER_TEXTURE_2D:
                 if (pglFramebufferTexture2D)
@@ -837,10 +1069,22 @@ int main(int argc, char *argv[]) {
         if (strcmp(argv[i], "-w") == 0 && i + 1 < argc) win_width = atoi(argv[++i]);
         else if (strcmp(argv[i], "-h") == 0 && i + 1 < argc) win_height = atoi(argv[++i]);
         else if (strcmp(argv[i], "-gl") == 0) use_gl_relay = 1;
+        else if (strcmp(argv[i], "-rotate") == 0 && i + 1 < argc) {
+            i++;
+            if (strcmp(argv[i], "CW") == 0 || strcmp(argv[i], "cw") == 0) rotate_mode = 1;
+            else if (strcmp(argv[i], "CCW") == 0 || strcmp(argv[i], "ccw") == 0) rotate_mode = 2;
+            else if (strcmp(argv[i], "180") == 0) rotate_mode = 3;
+        }
     }
 
-    fprintf(stderr, "[SERVER] Starting display server (%dx%d, gl=%s)\n",
-            win_width, win_height, use_gl_relay ? "forced" : "auto");
+    /* For 90°/270° rotation the game renders at portrait resolution
+     * (e.g. 768x1024) but the window stays landscape (1024x768).
+     * We capture the game's portrait backbuffer and blit it rotated. */
+
+    fprintf(stderr, "[SERVER] Starting display server (%dx%d, gl=%s, rotate=%s)\n",
+            win_width, win_height, use_gl_relay ? "forced" : "auto",
+            rotate_mode == 0 ? "none" : rotate_mode == 1 ? "CW" :
+            rotate_mode == 2 ? "CCW" : "180");
 
     /* Initialize SDL */
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) < 0) {
@@ -924,6 +1168,23 @@ int main(int argc, char *argv[]) {
 
     init_fb_rendering();
 
+    /* Set up rotation FBO before the main loop — needed for both
+     * forced GL mode (-gl) and auto-detected GL mode */
+    if (rotate_mode && pglGenFramebuffers) {
+        int game_w, game_h;
+        if (rotate_mode == 1 || rotate_mode == 2) {
+            /* CW/CCW: game renders portrait (swapped from window) */
+            game_w = win_height;  /* 768 */
+            game_h = win_width;   /* 1024 */
+        } else {
+            /* 180°: same resolution as window */
+            game_w = win_width;
+            game_h = win_height;
+        }
+        rotation_init_fbo(game_w, game_h);
+        /* FBO is left bound — game will render into it */
+    }
+
     fprintf(stderr, "[SERVER] Ready. Waiting for game...\n");
 
     /* Main loop */
@@ -948,6 +1209,11 @@ int main(int argc, char *argv[]) {
             glViewport(0, 0, win_width, win_height);
             glClearColor(0, 0, 0, 1);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+
+            /* If rotation FBO exists (created before main loop), bind it
+             * so auto-detected GL games also render into it */
+            if (rotate_mode && rot_fbo)
+                pglBindFramebuffer(GL_FRAMEBUFFER, rot_fbo);
         }
 
         if (use_gl_relay) {
@@ -962,6 +1228,10 @@ int main(int argc, char *argv[]) {
             /* Check for complete frame */
             if (*gl_shm_frame_ready(gl_cmd_shm)) {
                 process_gl_commands(gl_cmd_shm);
+                /* If rotation active, blit rotation FBO to window, rotated */
+                if (rotate_mode && rot_fbo) {
+                    rotation_present();
+                }
                 SDL_GL_SwapWindow(window);
                 *gl_shm_write_pos(gl_cmd_shm) = 0;
                 __sync_synchronize();

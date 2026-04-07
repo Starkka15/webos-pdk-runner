@@ -349,4 +349,169 @@ static uint8_t *pvrtc_decompress(uint32_t format, const void *data,
     return result;
 }
 
+/* ================================================================
+ * ATC (Adreno Texture Compression) decompression
+ * GL_ATC_RGB_AMD (0x8C92) and GL_ATC_RGBA_EXPLICIT_ALPHA_AMD (0x8C93)
+ *
+ * ATC RGB block (8 bytes):
+ *   [0..1] color0: RGB555 (bit 15 = interpolation mode flag)
+ *          if bit15=0: color0 is 15-bit RGB (5:5:5)
+ *          if bit15=1: color0 is 15-bit RGB (5:5:5), different interp
+ *   [2..3] color1: RGB565 (same as DXT1)
+ *   [4..7] 2-bit lookup table (32 bits, 16 pixels)
+ *
+ * ATC RGBA explicit alpha block (16 bytes):
+ *   [0..7]  4-bit alpha values (64 bits, 16 pixels)
+ *   [8..15] ATC RGB block (same as above)
+ * ================================================================ */
+
+#define ATC_RGB_AMD                     0x8C92
+#define ATC_RGBA_EXPLICIT_ALPHA_AMD     0x8C93
+#define ATC_RGBA_INTERPOLATED_ALPHA_AMD 0x87EE
+
+static inline int atc_is_atc(uint32_t fmt) {
+    return fmt == ATC_RGB_AMD || fmt == ATC_RGBA_EXPLICIT_ALPHA_AMD ||
+           fmt == ATC_RGBA_INTERPOLATED_ALPHA_AMD;
+}
+
+static inline void atc_rgb555_to_rgb(uint16_t c, uint8_t *r, uint8_t *g, uint8_t *b) {
+    *r = ((c >> 10) & 0x1F) * 255 / 31;
+    *g = ((c >>  5) & 0x1F) * 255 / 31;
+    *b = ((c >>  0) & 0x1F) * 255 / 31;
+}
+
+static inline void atc_rgb565_to_rgb(uint16_t c, uint8_t *r, uint8_t *g, uint8_t *b) {
+    *r = ((c >> 11) & 0x1F) * 255 / 31;
+    *g = ((c >>  5) & 0x3F) * 255 / 63;
+    *b = ((c >>  0) & 0x1F) * 255 / 31;
+}
+
+static inline uint8_t atc_clamp(int v) {
+    return v < 0 ? 0 : (v > 255 ? 255 : v);
+}
+
+static void atc_decompress_rgb_block(const uint8_t *block, uint8_t out[4*4*4]) {
+    uint16_t c0_raw = block[0] | (block[1] << 8);
+    uint16_t c1_raw = block[2] | (block[3] << 8);
+    uint32_t lut = block[4] | (block[5] << 8) | (block[6] << 16) | ((uint32_t)block[7] << 24);
+
+    uint8_t r0, g0, b0, r1, g1, b1;
+    atc_rgb555_to_rgb(c0_raw & 0x7FFF, &r0, &g0, &b0);
+    atc_rgb565_to_rgb(c1_raw, &r1, &g1, &b1);
+
+    int method = (c0_raw >> 15) & 1;
+
+    /* Build 4-color palette */
+    uint8_t palette[4][3];
+    if (method == 0) {
+        /* Method 0: color0, 5/8*c0 + 3/8*c1, 3/8*c0 + 5/8*c1, color1 */
+        palette[0][0] = r0; palette[0][1] = g0; palette[0][2] = b0;
+        palette[1][0] = (5 * r0 + 3 * r1) / 8;
+        palette[1][1] = (5 * g0 + 3 * g1) / 8;
+        palette[1][2] = (5 * b0 + 3 * b1) / 8;
+        palette[2][0] = (3 * r0 + 5 * r1) / 8;
+        palette[2][1] = (3 * g0 + 5 * g1) / 8;
+        palette[2][2] = (3 * b0 + 5 * b1) / 8;
+        palette[3][0] = r1; palette[3][1] = g1; palette[3][2] = b1;
+    } else {
+        /* Method 1 (hardware-verified on Adreno 220):
+         * idx 0: black
+         * idx 1: clamp(c0 - c1/4)
+         * idx 2: c0
+         * idx 3: c1 */
+        palette[0][0] = 0; palette[0][1] = 0; palette[0][2] = 0;
+        palette[1][0] = atc_clamp(r0 - r1 / 4);
+        palette[1][1] = atc_clamp(g0 - g1 / 4);
+        palette[1][2] = atc_clamp(b0 - b1 / 4);
+        palette[2][0] = r0; palette[2][1] = g0; palette[2][2] = b0;
+        palette[3][0] = r1; palette[3][1] = g1; palette[3][2] = b1;
+    }
+
+    for (int i = 0; i < 16; i++) {
+        int idx = (lut >> (i * 2)) & 3;
+        out[i * 4 + 0] = palette[idx][0];
+        out[i * 4 + 1] = palette[idx][1];
+        out[i * 4 + 2] = palette[idx][2];
+        out[i * 4 + 3] = 255;
+    }
+}
+
+static uint8_t *atc_decompress(uint32_t format, const void *data,
+                                int width, int height, int *out_size) {
+    int bw = (width + 3) / 4;
+    int bh = (height + 3) / 4;
+    int has_alpha = (format != ATC_RGB_AMD);
+    int block_bytes = has_alpha ? 16 : 8;
+
+    uint8_t *result = (uint8_t *)malloc(width * height * 4);
+    if (!result) return NULL;
+    memset(result, 255, width * height * 4);
+
+    const uint8_t *src = (const uint8_t *)data;
+    for (int by = 0; by < bh; by++) {
+        for (int bx = 0; bx < bw; bx++) {
+            uint8_t block_rgba[4 * 4 * 4];
+            const uint8_t *block_ptr = src;
+
+            if (has_alpha && format == ATC_RGBA_EXPLICIT_ALPHA_AMD) {
+                /* First 8 bytes: explicit 4-bit alpha per pixel */
+                atc_decompress_rgb_block(src + 8, block_rgba);
+                /* Apply explicit alpha from first 8 bytes */
+                for (int i = 0; i < 16; i++) {
+                    int byte_idx = i / 2;
+                    int nibble = (i & 1) ? (src[byte_idx] >> 4) : (src[byte_idx] & 0xF);
+                    block_rgba[i * 4 + 3] = nibble * 17; /* 0..15 → 0..255 */
+                }
+            } else if (has_alpha && format == ATC_RGBA_INTERPOLATED_ALPHA_AMD) {
+                /* DXT5-style interpolated alpha block + ATC RGB */
+                uint8_t a0 = src[0], a1 = src[1];
+                uint8_t alpha_palette[8];
+                alpha_palette[0] = a0;
+                alpha_palette[1] = a1;
+                if (a0 > a1) {
+                    for (int j = 1; j <= 6; j++)
+                        alpha_palette[1 + j] = ((7 - j) * a0 + j * a1) / 7;
+                } else {
+                    for (int j = 1; j <= 4; j++)
+                        alpha_palette[1 + j] = ((5 - j) * a0 + j * a1) / 5;
+                    alpha_palette[6] = 0;
+                    alpha_palette[7] = 255;
+                }
+                /* 48-bit alpha lookup (3 bits per pixel) */
+                uint64_t abits = 0;
+                for (int j = 0; j < 6; j++)
+                    abits |= (uint64_t)src[2 + j] << (8 * j);
+                atc_decompress_rgb_block(src + 8, block_rgba);
+                for (int i = 0; i < 16; i++) {
+                    int aidx = (abits >> (i * 3)) & 7;
+                    block_rgba[i * 4 + 3] = alpha_palette[aidx];
+                }
+            } else {
+                atc_decompress_rgb_block(src, block_rgba);
+            }
+
+            /* Copy 4x4 block into output */
+            for (int py = 0; py < 4; py++) {
+                int dy = by * 4 + py;
+                if (dy >= height) break;
+                for (int px = 0; px < 4; px++) {
+                    int dx = bx * 4 + px;
+                    if (dx >= width) break;
+                    int si = (py * 4 + px) * 4;
+                    int di = (dy * width + dx) * 4;
+                    result[di + 0] = block_rgba[si + 0];
+                    result[di + 1] = block_rgba[si + 1];
+                    result[di + 2] = block_rgba[si + 2];
+                    result[di + 3] = block_rgba[si + 3];
+                }
+            }
+
+            src += block_bytes;
+        }
+    }
+
+    if (out_size) *out_size = width * height * 4;
+    return result;
+}
+
 #endif /* PVRTC_DECODE_H */

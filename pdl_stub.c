@@ -488,43 +488,88 @@ const char *PDL_GetHardware(void) {
  *  PDL_Sensors.h stubs
  * ================================================================== */
 
-/* Sensor type (Sint32 in real header) */
+/* Sensor types (Sint32 in real header) */
 typedef int PDL_SensorType;
-#define PDL_SENSOR_NONE (-1)
+#define PDL_SENSOR_NONE            (-1)
+#define PDL_SENSOR_ACCELEROMETER   0
+#define PDL_SENSOR_COMPASS         1
 
-/* Sensor event union — 128 bytes reserved in real header */
+/* Sensor event structs matching real PDL_Sensors.h layout */
+typedef struct { PDL_SensorType type; float x, y, z; } PDL_AccelerometerEvent;
 typedef union {
     PDL_SensorType type;
+    PDL_AccelerometerEvent accelerometer;
     unsigned char reserved[128];
 } PDL_SensorEvent;
 
+/* Read accelerometer values from input SHM (written by display server from keyboard) */
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+
+static int accel_enabled = 0;
+static void *accel_shm = NULL;
+
+static void ensure_accel_shm(void) {
+    if (accel_shm) return;
+    int fd = shm_open("/webos_pdk_input", O_RDONLY, 0);
+    if (fd < 0) return;
+    accel_shm = mmap(NULL, 64 * 1024, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (accel_shm == MAP_FAILED) accel_shm = NULL;
+}
+
+static void read_accel(float *x, float *y, float *z) {
+    ensure_accel_shm();
+    if (accel_shm) {
+        /* Offsets match pdk_input.h: accel_x at byte 16, y at 20, z at 24 */
+        *x = *(float *)((char *)accel_shm + 16);
+        *y = *(float *)((char *)accel_shm + 20);
+        *z = *(float *)((char *)accel_shm + 24);
+    } else {
+        *x = 0.0f; *y = 0.0f; *z = -9.8f;
+    }
+}
+
 PDL_Err PDL_EnableAccelerometer(PDL_bool enable) {
-    (void)enable;
+    accel_enabled = enable;
     return PDL_NOERROR;
 }
 
 PDL_bool PDL_SensorExists(PDL_SensorType sensor) {
-    (void)sensor;
+    /* Report accelerometer as available */
+    if (sensor == PDL_SENSOR_ACCELEROMETER) return PDL_TRUE;
     return PDL_FALSE;
 }
 
 PDL_Err PDL_EnableSensor(PDL_SensorType sensor, PDL_bool bEnable) {
-    (void)sensor; (void)bEnable;
+    if (sensor == PDL_SENSOR_ACCELEROMETER) accel_enabled = bEnable;
     return PDL_NOERROR;
 }
 
 PDL_Err PDL_PollSensor(PDL_SensorType sensor, PDL_SensorEvent *event) {
-    (void)sensor;
-    if (event) {
-        memset(event, 0, sizeof(*event));
+    if (!event) return PDL_NOERROR;
+    memset(event, 0, sizeof(*event));
+    if (sensor == PDL_SENSOR_ACCELEROMETER && accel_enabled) {
+        event->type = PDL_SENSOR_ACCELEROMETER;
+        read_accel(&event->accelerometer.x,
+                   &event->accelerometer.y,
+                   &event->accelerometer.z);
+    } else {
         event->type = PDL_SENSOR_NONE;
     }
     return PDL_NOERROR;
 }
 
 PDL_Err PDL_PollActiveSensors(PDL_SensorEvent *event) {
-    if (event) {
-        memset(event, 0, sizeof(*event));
+    if (!event) return PDL_NOERROR;
+    memset(event, 0, sizeof(*event));
+    if (accel_enabled) {
+        event->type = PDL_SENSOR_ACCELEROMETER;
+        read_accel(&event->accelerometer.x,
+                   &event->accelerometer.y,
+                   &event->accelerometer.z);
+    } else {
         event->type = PDL_SENSOR_NONE;
     }
     return PDL_NOERROR;

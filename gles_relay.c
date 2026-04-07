@@ -1015,8 +1015,8 @@ void glGetFloatv(GLenum pname, GLfloat *params) {
 
 const GLubyte *glGetString(GLenum name) {
     switch (name) {
-        case 0x1F00: return (const GLubyte *)"Imagination Technologies";  /* GL_VENDOR */
-        case 0x1F01: return (const GLubyte *)"PowerVR SGX 540";          /* GL_RENDERER */
+        case 0x1F00: return (const GLubyte *)"Qualcomm";                  /* GL_VENDOR */
+        case 0x1F01: return (const GLubyte *)"Adreno (TM) 220";          /* GL_RENDERER */
         case 0x1F02: return (const GLubyte *)"OpenGL ES-CM 1.1";         /* GL_VERSION */
         case 0x1F03: return (const GLubyte *)                             /* GL_EXTENSIONS */
             "GL_OES_framebuffer_object "
@@ -1046,7 +1046,12 @@ const GLubyte *glGetString(GLenum name) {
             "GL_OES_single_precision "
             "GL_OES_byte_coordinates "
             "GL_EXT_texture_format_BGRA8888 "
-            "GL_IMG_texture_compression_pvrtc "
+            "GL_AMD_compressed_ATC_texture "
+            "GL_ATI_texture_compression_atitc "
+            "GL_OES_texture_half_float "
+            "GL_OES_texture_half_float_linear "
+            "GL_QCOM_tiled_rendering "
+            "GL_QCOM_writeonly_rendering "
             "GL_EXT_multi_draw_arrays";
         default: return (const GLubyte *)"";
     }
